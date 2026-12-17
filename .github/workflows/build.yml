@@ -1,0 +1,79 @@
+name: Build kernel
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # This repo is only the common/ subtree of the Android Common Kernel
+      # workspace (a fork of Google's common-android17-6.18), not the whole
+      # repo-tool workspace -- so sync that first, then swap this checkout
+      # in as common/ before building, same as the README/aosp-build CI do.
+      - name: Checkout unoq-kernel
+        uses: actions/checkout@v4
+        with:
+          path: unoq-kernel
+
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          docker-images: false
+
+      - name: Install repo tool
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -s -o "$HOME/bin/repo" https://storage.googleapis.com/git-repo-downloads/repo
+          chmod a+x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Sync the Android Common Kernel workspace
+        run: |
+          git config --global user.email "ci@ramdisk.in"
+          git config --global user.name "unoq-kernel CI"
+          mkdir kernel && cd kernel
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android17-6.18 --depth=1
+          repo sync -j4 --no-tags --no-clone-bundle
+
+      - name: Swap in the UNO Q kernel fork
+        run: rsync -a --delete --exclude .git unoq-kernel/ kernel/common/
+
+      - name: Build //common:unoq_dist
+        run: |
+          cd kernel
+          tools/bazel build //common:unoq_dist
+
+      - name: Collect dist artifacts
+        run: |
+          cd kernel
+          bazel-bin/common/unoq_dist --destdir="$(pwd)/dist" --wipe_destdir
+
+      - name: Upload kernel dist (per-run artifact, 14 days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: unoq-kernel-dist
+          path: kernel/dist
+          retention-days: 14
+
+      - name: Zip dist for the release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: (cd kernel/dist && zip -r ../../unoq-kernel-dist.zip .)
+
+      - name: Publish to the "latest" release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest -R ramdisk-labs/unoq-kernel --yes --cleanup-tag || true
+          gh release create latest unoq-kernel-dist.zip \
+            -R ramdisk-labs/unoq-kernel \
+            --title "Latest kernel build" \
+            --notes "Automated build from commit ${{ github.sha }} on $(date -u +%Y-%m-%dT%H:%M:%SZ)."
